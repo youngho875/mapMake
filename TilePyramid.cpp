@@ -1,10 +1,11 @@
 #include "TilePyramid.h"
-#include <gdal_priv.h>
-#include <memory>
-#include <vector>
-#include <stdexcept>
+#include "TileJob.h"
 #include <algorithm>
 #include <cpl_string.h>
+#include <gdal_priv.h>
+#include <memory>
+#include <stdexcept>
+#include <vector>
 namespace mm
 {
 namespace
@@ -137,6 +138,6 @@ void SavePyramidCache(GDALDataset *tile, const std::filesystem::path &path, std:
         throw std::runtime_error("Cannot save lossless pyramid cache");
     }
     saved.reset();
-    std::filesystem::rename(partial, path);
+    TileJob::Replace(partial, path);
 }
 } // namespace mm

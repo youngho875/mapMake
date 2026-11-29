@@ -1,14 +1,14 @@
-﻿#include <afxwin.h>
-#include <afxcmn.h>
-#include <afxdlgs.h>
-#include <afxdialogex.h>
-#include <thread>
-#include <atlconv.h>
-#include <mutex>
-#include <fstream>
-#include "TileDialog.h"
+﻿#include "TileDialog.h"
 #include "RasterTiles.h"
 #include "resource.h"
+#include <afxcmn.h>
+#include <afxdialogex.h>
+#include <afxdlgs.h>
+#include <afxwin.h>
+#include <atlconv.h>
+#include <fstream>
+#include <mutex>
+#include <thread>
 namespace
 {
 CString W(const std::string &s)
@@ -52,7 +52,8 @@ class Tiles : public CDialogEx
     {
         busy_ = value;
         for (int id : {IDC_T_START, IDC_T_OUTPUT, IDC_T_PICK, IDC_T_DLL, IDC_T_DLL_PICK, IDC_T_MIN, IDC_T_MAX,
-                       IDC_T_FORMAT, IDC_T_EPSG, IDC_T_LIMIT, IDC_T_AUTO, IDC_T_SCALE, IDC_T_MERGE, IDCANCEL})
+                       IDC_T_MODE, IDC_T_FORMAT, IDC_T_EPSG, IDC_T_LIMIT, IDC_T_AUTO, IDC_T_SCALE,
+                       IDC_T_MERGE, IDCANCEL})
             GetDlgItem(id)->EnableWindow(!value);
         GetDlgItem(IDC_T_STOP)->EnableWindow(value);
         if (!value)
@@ -94,6 +95,14 @@ class Tiles : public CDialogEx
         box->AddString(L"고도 GeoTIFF (원본 높이값 보존)");
         box->AddString(L"고도 Terrain-RGB PNG (0.1m / XYZ)");
         box->SetCurSel(0);
+        auto mode = (CComboBox *)GetDlgItem(IDC_T_MODE);
+        if (mode->GetCount() == 0)
+        {
+            mode->AddString(L"새 작업");
+            mode->AddString(L"중단 작업 이어 만들기");
+            mode->AddString(L"변경 데이터 갱신");
+            mode->SetCurSel(0);
+        }
         Busy(false);
         if (layers_.front().type != "RASTER")
         {
@@ -143,6 +152,7 @@ class Tiles : public CDialogEx
         if (busy_ || worker_.joinable())
             return;
         mm::TileOptions options;
+        options.runMode = static_cast<mm::TileRunMode>(((CComboBox *)GetDlgItem(IDC_T_MODE))->GetCurSel());
         options.terrainRgb = ((CComboBox *)GetDlgItem(IDC_T_FORMAT))->GetCurSel() == 3;
         options.elevation = ((CComboBox *)GetDlgItem(IDC_T_FORMAT))->GetCurSel() == 2;
         options.merge = IsDlgButtonChecked(IDC_T_MERGE) == BST_CHECKED;
@@ -266,11 +276,11 @@ class Tiles : public CDialogEx
             return 0;
         }
         CString text;
-        text.Format(L"%s: 생성 %llu / 빈 타일 %llu / 실패 파일 %d\r\n%s",
+        text.Format(L"%s: 생성 %llu / 재사용 %llu / 빈 타일 %llu / 실패 파일 %d\r\n%s",
                     result_.cancelled ? L"중지"
                     : result_.failed  ? L"일부 실패"
                                       : L"완료",
-                    result_.written, result_.empty, result_.failed, result_.folder.c_str());
+                    result_.written, result_.reused, result_.empty, result_.failed, result_.folder.c_str());
         SetDlgItemText(IDC_T_STATUS, text);
         CString detail;
         for (auto &m : result_.messages)

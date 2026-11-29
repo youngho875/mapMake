@@ -128,3 +128,5 @@
 
 #define IDC_WMTS_URL 1700
 #define IDC_INPUT_HELP 1701
+
+#define IDC_T_MODE 1980

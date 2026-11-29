@@ -1,22 +1,25 @@
 #include "RasterTiles.h"
+#include "CopStyle.h"
+#include "TileJob.h"
 #include "TilePyramid.h"
-#include <windows.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cpl_conv.h>
+#include <cpl_minixml.h>
+#include <fstream>
 #include <gdal_priv.h>
 #include <gdal_utils.h>
 #include <gdalwarper.h>
-#include <ogrsf_frmts.h>
-#include <cpl_conv.h>
-#include <algorithm>
-#include <map>
-#include <cpl_minixml.h>
-#include "CopStyle.h"
-#include <cmath>
-#include <memory>
-#include <fstream>
 #include <iomanip>
+#include <map>
+#include <memory>
+#include <ogrsf_frmts.h>
+#include <set>
 #include <sstream>
-#include <chrono>
 #include <stdexcept>
+#include <tuple>
+#include <windows.h>
 namespace mm
 {
 namespace
@@ -111,9 +114,11 @@ TileResult MakeVectorTiles(const std::vector<Layer> &layers, const TileOptions &
     TileResult result;
     fs::create_directories(opt.output);
     result.folder =
-        opt.output / ("mvt_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()));
+        opt.job ? opt.job->Root()
+                : opt.output /
+                      ("mvt_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()));
     fs::create_directory(result.folder);
-    std::ofstream catalog(result.folder / "map-sources.xml");
+    std::ofstream catalog(result.folder / "map-sources.pending.xml");
     catalog << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<MapSources version=\"1\">\n";
     auto escape = [](const std::string &s) {
         char *p = CPLEscapeString(s.c_str(), -1, CPLES_XML);
@@ -210,68 +215,88 @@ TileResult MakeVectorTiles(const std::vector<Layer> &layers, const TileOptions &
                 progress(message);
             }
             auto name = std::to_string(index) + "_" + item.local.stem().u8string();
-            auto folder = result.folder / fs::u8path(name);
-            pending = folder;
-            pending += ".partial";
-            Args args{"FORMAT=DIRECTORY", "MINZOOM=" + std::to_string(opt.minZoom),
-                      "MAXZOOM=" + std::to_string(maxz), "COMPRESS=YES"};
-            auto out = Own(driver->Create(pending.u8string().c_str(), 0, 0, 0, GDT_Unknown, args.get()));
-            if (!out)
-                throw std::runtime_error("Cannot create MVT dataset.");
-            auto layer =
-                out->CreateLayer(item.local.stem().u8string().c_str(), &merc, input->GetGeomType(), nullptr);
-            if (!layer)
-                throw std::runtime_error("Cannot create MVT layer.");
-            auto def = input->GetLayerDefn();
-            for (int j = 0; j < def->GetFieldCount(); ++j)
+            auto folder =
+                opt.job ? opt.job->Folder(opt.merge ? item.name
+                                                    : fs::absolute(item.local).lexically_normal().u8string(),
+                                          index, item.local.stem().u8string())
+                        : result.folder / fs::u8path(name);
+            if (opt.job)
+                opt.job->EnsureLayout(folder, std::to_string(opt.minZoom) + ":" + std::to_string(maxz));
+            const bool reuse = opt.job && TileJob::VectorReady(folder);
+            if (!reuse)
             {
-                OGRFieldDefn field(def->GetFieldDefn(j));
-                auto type = field.GetType();
-                if (type != OFTInteger && type != OFTInteger64 && type != OFTReal && type != OFTString)
-                    field.SetType(OFTString);
-                if (layer->CreateField(&field) != OGRERR_NONE)
-                    throw std::runtime_error("Cannot copy attribute schema.");
-            }
-            const GIntBig total = input->GetFeatureCount(TRUE);
-            GIntBig done = 0;
-            input->ResetReading();
-            while (!cancel)
-            {
-                auto f = std::unique_ptr<OGRFeature, decltype(&OGRFeature::DestroyFeature)>(
-                    input->GetNextFeature(), OGRFeature::DestroyFeature);
-                if (!f)
-                    break;
-                auto dest = std::unique_ptr<OGRFeature, decltype(&OGRFeature::DestroyFeature)>(
-                    OGRFeature::CreateFeature(layer->GetLayerDefn()), OGRFeature::DestroyFeature);
-                if (dest->SetFrom(f.get()) != OGRERR_NONE)
-                    throw std::runtime_error("Attribute copy failed.");
-                dest->SetFID(f->GetFID());
-                auto g = dest->GetGeometryRef();
-                if (g && g->transform(ct.get()) != OGRERR_NONE)
-                    throw std::runtime_error("Feature transform failed.");
-                if (layer->CreateFeature(dest.get()) != OGRERR_NONE)
-                    throw std::runtime_error("MVT feature write failed.");
-                ++done;
-                if (numeric)
-                    numeric(index, layers.size(), (uint64_t)(total > 0 ? done * 90 / total : 0), 100);
-            }
-            progress("Finalizing MVT tiles (GDAL): " + item.local.filename().u8string());
-            CPLErrorReset();
-            out.reset();
-            if (CPLGetLastErrorType() >= CE_Failure)
-                throw std::runtime_error(CPLGetLastErrorMsg());
-            if (cancel)
-            {
+                pending = folder;
+                pending += ".partial";
                 fs::remove_all(pending);
-                break;
+                Args args{"FORMAT=DIRECTORY", "MINZOOM=" + std::to_string(opt.minZoom),
+                          "MAXZOOM=" + std::to_string(maxz), "COMPRESS=YES"};
+                auto out = Own(driver->Create(pending.u8string().c_str(), 0, 0, 0, GDT_Unknown, args.get()));
+                if (!out)
+                    throw std::runtime_error("Cannot create MVT dataset.");
+                auto layer = out->CreateLayer(item.local.stem().u8string().c_str(), &merc,
+                                              input->GetGeomType(), nullptr);
+                if (!layer)
+                    throw std::runtime_error("Cannot create MVT layer.");
+                auto def = input->GetLayerDefn();
+                for (int j = 0; j < def->GetFieldCount(); ++j)
+                {
+                    OGRFieldDefn field(def->GetFieldDefn(j));
+                    auto type = field.GetType();
+                    if (type != OFTInteger && type != OFTInteger64 && type != OFTReal && type != OFTString)
+                        field.SetType(OFTString);
+                    if (layer->CreateField(&field) != OGRERR_NONE)
+                        throw std::runtime_error("Cannot copy attribute schema.");
+                }
+                const GIntBig total = input->GetFeatureCount(TRUE);
+                GIntBig done = 0;
+                input->ResetReading();
+                while (!cancel)
+                {
+                    auto f = std::unique_ptr<OGRFeature, decltype(&OGRFeature::DestroyFeature)>(
+                        input->GetNextFeature(), OGRFeature::DestroyFeature);
+                    if (!f)
+                        break;
+                    auto dest = std::unique_ptr<OGRFeature, decltype(&OGRFeature::DestroyFeature)>(
+                        OGRFeature::CreateFeature(layer->GetLayerDefn()), OGRFeature::DestroyFeature);
+                    if (dest->SetFrom(f.get()) != OGRERR_NONE)
+                        throw std::runtime_error("Attribute copy failed.");
+                    dest->SetFID(f->GetFID());
+                    auto g = dest->GetGeometryRef();
+                    if (g && g->transform(ct.get()) != OGRERR_NONE)
+                        throw std::runtime_error("Feature transform failed.");
+                    if (layer->CreateFeature(dest.get()) != OGRERR_NONE)
+                        throw std::runtime_error("MVT feature write failed.");
+                    ++done;
+                    if (numeric)
+                        numeric(index, layers.size(), (uint64_t)(total > 0 ? done * 90 / total : 0), 100);
+                }
+                progress("Finalizing MVT tiles (GDAL): " + item.local.filename().u8string());
+                CPLErrorReset();
+                out.reset();
+                if (CPLGetLastErrorType() >= CE_Failure)
+                    throw std::runtime_error(CPLGetLastErrorMsg());
+                if (cancel)
+                {
+                    fs::remove_all(pending);
+                    break;
+                }
+                if (opt.job)
+                    fs::copy_file(folder / ".layout", pending / ".layout",
+                                  fs::copy_options::overwrite_existing);
+                fs::remove_all(folder);
+                fs::rename(pending, folder);
+                pending.clear();
+                if (opt.job)
+                    TileJob::MarkVectorReady(folder);
             }
-            fs::rename(pending, folder);
-            pending.clear();
             uint64_t written = 0;
             for (auto &f : fs::recursive_directory_iterator(folder))
                 if (f.path().extension() == ".pbf")
                     ++written;
-            result.written += written;
+            if (reuse)
+                result.reused += written;
+            else
+                result.written += written;
             planned += count;
             catalog << "  <Layer id=\"" << result.folder.filename().u8string() << "_" << index << "\" name=\""
                     << escape(item.local.stem().u8string()) << "\" type=\"VectorTile\">\n    <Path>"
@@ -298,6 +323,11 @@ TileResult MakeVectorTiles(const std::vector<Layer> &layers, const TileOptions &
         }
     }
     catalog << "</MapSources>\n";
+    catalog.close();
+    if (!catalog)
+        throw std::runtime_error("Cannot save tile catalog");
+    if (!cancel && !result.failed)
+        TileJob::Replace(result.folder / "map-sources.pending.xml", result.folder / "map-sources.xml");
     result.cancelled = cancel;
     std::ofstream report(result.folder / "result.txt");
     report << "MVT generation\nselected=" << layers.size() << " processed=" << index
@@ -337,8 +367,8 @@ TileResult MakeRasterTiles(const std::vector<Layer> &layers, const TileOptions &
     fs::create_directories(opt.output);
     TileResult result;
     auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
-    result.folder = opt.output / ("xyz_" + std::to_string(stamp));
-    if (!fs::create_directory(result.folder))
+    result.folder = opt.job ? opt.job->Root() : opt.output / ("xyz_" + std::to_string(stamp));
+    if (!opt.job && !fs::create_directory(result.folder))
         throw std::runtime_error("Cannot create unique tile output directory.");
     uint64_t planned = 0;
     size_t index = 0;
@@ -467,7 +497,14 @@ TileResult MakeRasterTiles(const std::vector<Layer> &layers, const TileOptions &
             for (auto &c : safeName)
                 if ((unsigned char)c < 32 || std::string("<>:\"/\\|?*").find(c) != std::string::npos)
                     c = '_';
-            auto folder = result.folder / (std::to_string(index) + "_" + safeName);
+            auto folder = opt.job
+                              ? opt.job->Folder(opt.merge && !opt.terrainRgb
+                                                    ? layer.name
+                                                    : fs::absolute(layer.local).lexically_normal().u8string(),
+                                                index, safeName)
+                              : result.folder / (std::to_string(index) + "_" + safeName);
+            if (opt.job)
+                opt.job->EnsureLayout(folder, std::to_string(opt.minZoom) + ":" + std::to_string(maxZoom));
             fs::create_directories(folder);
             if (opt.terrainRgb)
             {
@@ -493,9 +530,10 @@ TileResult MakeRasterTiles(const std::vector<Layer> &layers, const TileOptions &
                         fs::remove_all(path, ec);
                     }
                 }
-            } cacheCleanup{opt.jpeg ? cache : fs::path()};
+            } cacheCleanup{opt.jpeg && !opt.job ? cache : fs::path()};
             progress(pyramid ? "Imagery pyramid: maximum zoom from source, lower zooms from child tiles"
                              : "Elevation: resampling numeric heights for each zoom");
+            std::set<std::tuple<int, int64_t, int64_t>> failedTiles;
             uint64_t done = 0;
             if (numeric)
                 numeric(index, layers.size(), done, count);
@@ -509,6 +547,28 @@ TileResult MakeRasterTiles(const std::vector<Layer> &layers, const TileOptions &
                         try
                         {
                             const bool parentTile = pyramid && range.z < maxZoom;
+                            auto target = folder / std::to_string(range.z) / std::to_string(x) /
+                                          (std::to_string(y) + (opt.jpeg ? ".jpg" : ".png"));
+                            if (parentTile)
+                                for (int dx = 0; dx < 2; ++dx)
+                                    for (int dy = 0; dy < 2; ++dy)
+                                        if (failedTiles.count({range.z + 1, x * 2 + dx, y * 2 + dy}))
+                                            throw std::runtime_error(
+                                                "Child tile failed; parent deferred until resume");
+                            const auto cached = cache / std::to_string(range.z) / std::to_string(x) /
+                                                (std::to_string(y) + ".png");
+                            if (opt.job && (TileJob::Empty(target) || (TileJob::Reusable(target) &&
+                                                                       (!opt.jpeg || range.z == opt.minZoom ||
+                                                                        TileJob::Reusable(cached)))))
+                            {
+                                ++result.reused;
+                                ++done;
+                                if (numeric)
+                                    numeric(index, layers.size(), done, count);
+                                continue;
+                            }
+                            if (opt.job && pyramid)
+                                TileJob::InvalidateAncestors(folder, range.z, x, y, opt.minZoom);
                             progress(std::string(parentTile ? "Reducing tile " : "Warping tile ") +
                                      std::to_string(range.z) + "/" + std::to_string(x) + "/" +
                                      std::to_string(y) + " (" + std::to_string(done + 1) + "/" +
@@ -569,6 +629,12 @@ TileResult MakeRasterTiles(const std::vector<Layer> &layers, const TileOptions &
                                              [](unsigned char a) { return a != 0; }))
                             {
                                 ++result.empty;
+                                if (opt.job)
+                                {
+                                    if (opt.jpeg)
+                                        fs::remove(cached);
+                                    TileJob::MarkEmpty(target);
+                                }
                                 continue;
                             }
                             Dataset rgb = Own(nullptr);
@@ -633,8 +699,7 @@ TileResult MakeRasterTiles(const std::vector<Layer> &layers, const TileOptions &
                                     throw std::runtime_error("Cannot prepare JPEG bands.");
                                 output = rgb.get();
                             }
-                            auto target = folder / std::to_string(range.z) / std::to_string(x) /
-                                          (std::to_string(y) + (opt.jpeg ? ".jpg" : ".png"));
+
                             fs::create_directories(target.parent_path());
                             partial = target;
                             partial += ".partial";
@@ -663,7 +728,12 @@ TileResult MakeRasterTiles(const std::vector<Layer> &layers, const TileOptions &
                                 fs::remove(partial, ec);
                                 break;
                             }
-                            fs::rename(partial, target);
+                            TileJob::Replace(partial, target);
+                            {
+                                auto empty = target;
+                                empty += ".empty";
+                                fs::remove(empty);
+                            }
                             partial.clear();
                             ++result.written;
                             if (done == 1 || done % 25 == 0)
@@ -680,6 +750,7 @@ TileResult MakeRasterTiles(const std::vector<Layer> &layers, const TileOptions &
                             }
                             if (cancel)
                                 break;
+                            failedTiles.emplace(range.z, x, y);
                             ++result.failed;
                             if (done == doneBefore)
                                 ++done;
@@ -695,7 +766,7 @@ TileResult MakeRasterTiles(const std::vector<Layer> &layers, const TileOptions &
                                 numeric(index, layers.size(), done, count);
                         }
                     }
-                if (pyramid && opt.jpeg && range.z < maxZoom)
+                if (pyramid && opt.jpeg && !opt.job && range.z < maxZoom)
                 {
                     std::error_code ignored;
                     fs::remove_all(cache / std::to_string(range.z + 1), ignored);
