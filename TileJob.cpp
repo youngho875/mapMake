@@ -14,8 +14,9 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
-#include <tlhelp32.h>
 #include <windows.h>
+#include <tlhelp32.h>
+
 namespace mm
 {
 namespace
